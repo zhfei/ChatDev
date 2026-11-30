@@ -1,8 +1,21 @@
 # Docker 项目在 VPS 一键部署、浏览器访问方案
 
-> 基于本项目 `deploy/` 目录的现有实现整理，用于指导其他 Docker 项目迁移到阿里云轻量应用服务器。默认面向个人使用和轻量业务，采用“本地构建、SSH 交付、单机 Compose、浏览器通过公网 IP 访问”的方式。
+> 本文件是一份可独立复制的完整实施指南。所有部署脚本、容器配置、环境变量示例、排除规则和回归测试均在本文内提供完整内容，不需要读取原项目的其他部署文件。基于当前项目的实现整理，用于指导其他 Docker 项目迁移到阿里云轻量应用服务器。默认面向个人使用和轻量业务，采用“本地构建、SSH 交付、单机 Compose、浏览器通过公网 IP 访问”的方式。
 >
 > 本文中的 `120.26.22.130`、`chatdev`、`6400`、工作目录和数据目录是当前项目实例，迁移其他项目时必须替换。本文是实现与操作指南，不代表已经登录目标 VPS 完成验收。
+
+## 阅读与独立使用方式
+
+把这一个 Markdown 文件复制到目标项目根目录，即可让开发者或代码助手依据本文完成改造。正文解释设计和操作，后半部分附上全部参考文件完整内容。正文中的 `deploy/…` 是要在目标项目创建的文件名，不是要求继续访问原项目的链接。
+
+推荐实施顺序：
+
+1. 先阅读第 12、13 节，确认目标项目的运行方式和替换参数。
+2. 按第 14 节目录创建文件，使用第 15 节各代码块作为参考实现。也可用第 16 节的可选提取命令生成文件。
+3. 按项目实际情况修改 Dockerfile、业务变量白名单、入口和健康接口；完成本地构建与启动验证后再发布。
+4. 依照第 9 节配置云防火墙，再运行唯一发布命令并按第 11 节验收。
+
+**完整部署方案不等于完整业务程序。** 本文不会复制 ChatDev 的业务源码、前端页面或成千上万行依赖锁文件。目标项目必须提供自己的源码、依赖清单/锁文件及构建脚本；这些业务输入在第 14 节逐项说明。没有模型功能的项目不需要 ChatDev 的模型密钥。不能把参考 Dockerfile 原样用于任意语言的项目。
 
 ## 1. 最终目标和使用体验
 
@@ -371,4 +384,775 @@ python3 -m unittest discover -s deploy/tests -v
 
 移植时建议搜索核对：`chatdev`、`CHATDEV_VERSION`、`120.26.22.130`、`8080`、`6400`、`/app`、`server_main.py`、`/api/workflows`、`/health/ready`、`API_KEY`、`BASE_URL`。这些值的替换应结合含义，不要对源码进行无差别全局替换。
 
-现有项目逐步操作可继续参考 [deploy/README-zh.md](deploy/README-zh.md)。将本方案迁移到新项目后，应以新项目实际文件、服务器和测试结果为准。
+将本方案迁移到新项目后，应以新项目实际文件、服务器和测试结果为准。下面给出全部参考文件的完整源码；无需回到原仓库查找脚本。
+
+## 14. 独立落地所需的完整文件与业务输入
+
+最终在目标项目形成下列目录。第 15 节已包含这里全部部署文件和可选测试的源码：
+
+```text
+目标项目根目录/
+├── Docker项目在vps一键部署浏览器访问方案.md  # 本文件
+├── .env.example                         # 从本文生成，再按项目修改
+├── .env                                 # 用户在本地创建，绝不提交或打包
+├── .dockerignore                        # 新建或合并，不能误排除构建所需文件
+├── .gitignore                           # 新建或合并，不覆盖目标项目原规则
+└── deploy/
+    ├── Dockerfile
+    ├── nginx.conf
+    ├── supervisord.conf
+    ├── compose.yaml
+    ├── build.sh
+    ├── publish.sh
+    ├── deploy.sh
+    └── tests/                           # 可选开发回归测试
+        ├── test_publish.py
+        └── test_deploy.py
+```
+
+### 14.1 参考 Dockerfile 要求的业务输入
+
+| 参考实现的输入 | 来源及移植方式 |
+| --- | --- |
+| `frontend/package.json`、`frontend/package-lock.json` | 目标前端项目自己提供；`npm ci` 要求两者匹配。用其他包管理器时替换 COPY 和安装命令 |
+| `frontend/` 源码、`npm run build`、输出 `dist` | 由目标项目自己的构建脚本提供；调整前端目录和最终静态文件 COPY 路径 |
+| `pyproject.toml`、`uv.lock` | 当前 Python 后端使用的业务依赖清单和锁文件；目标项目自行维护，不从 ChatDev 复制整套依赖 |
+| `server_main.py`、Python 模块目录 | 替换成目标后端程序及实际启动命令；同步 Supervisor 的工作目录和命令 |
+| `/health/ready`、`/api/workflows` | 目标项目实现自己的就绪和最小业务接口，或把所有检查位置改为已有接口 |
+| `/app/data` 等目录 | 来自目标项目真实的写入位置；调整挂载及运行用户权限，不创建无意义的业务卷 |
+
+纯 Node、Go、Java 或静态网站项目，应替换对应构建/运行阶段；发布链路仍可使用同样的 build → save → SSH → load → Compose 过程。单进程服务可取消 Nginx/Supervisor并直接监听容器统一入口；同时修改 CMD、代理、健康检查和运行依赖。纯静态网站也应把后端接口验收改为静态资源验收，不能保留不存在的 `/api/workflows`。
+
+### 14.2 自动生成的文件，不需要从其他仓库复制
+
+`images.tar.gz`、`VERSION` 由构建脚本生成；远端 `pending-version.env`、`version.env`、`successful-*`、`previous-*`、`.env.before-publish` 由部署流程生成。私钥、真实 `.env` 和模型密钥由用户本地提供，不出现在本文。
+
+当前参考镜像名、路径和端口是可替换的示例，**复制文件后必须按第 12 节逐项适配**。参考 `.dockerignore` 中的 `/frontend` 排除项由本参考 `build.sh` 在临时上下文中移除；若改为直接 `docker build .`，应调整该排除项，否则前端文件无法进入构建。
+
+## 15. 全部参考文件完整源码
+
+以下各代码块均为完整文件内容，不省略中间实现。迁移前保留目标项目已有文件；对于 `.gitignore`、`.dockerignore`、`.env.example`，应结合目标项目合并规则和配置，不能盲目覆盖。
+
+快照依据：本仓库 `afc0101` 版本的部署实现。后续修改目标项目时，优先保持脚本、配置与说明相互一致；本文不会自动跟随外部仓库变更。
+
+### 15.1 `deploy/Dockerfile`
+
+前后端参考镜像；首先替换业务依赖、路径和运行方式。
+
+<!-- BEGIN FILE: deploy/Dockerfile -->
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM node:24-alpine AS frontend
+WORKDIR /web
+COPY frontend/package*.json ./
+RUN --mount=type=secret,id=build_ca \
+    if [ -f /run/secrets/build_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/build_ca; fi; \
+    npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
+FROM python:3.12-slim AS python-builder
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config build-essential libcairo2-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=secret,id=build_ca \
+    if [ -f /run/secrets/build_ca ]; then export PIP_CERT=/run/secrets/build_ca; fi; \
+    pip install --no-cache-dir uv
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=secret,id=build_ca \
+    if [ -f /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca; fi; \
+    uv sync --no-cache --frozen
+
+FROM python:3.12-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends libcairo2 nginx supervisor \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m appuser
+COPY --from=python-builder /opt/venv /opt/venv
+COPY . .
+COPY --from=frontend /web/dist /usr/share/nginx/html
+COPY deploy/nginx.conf /etc/nginx/nginx.conf
+COPY deploy/supervisord.conf /etc/supervisor/chatdev.conf
+RUN mkdir -p /app/data /app/WareHouse /app/logs /app/temp \
+    && chown -R appuser:appuser /app \
+    && chmod 644 /etc/nginx/nginx.conf /etc/supervisor/chatdev.conf \
+    && chmod -R a+rX /usr/share/nginx/html
+ENV PATH="/opt/venv/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+USER appuser
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=6s --start-period=30s --retries=8 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=5)"
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/chatdev.conf"]
+```
+<!-- END FILE -->
+
+### 15.2 `deploy/nginx.conf`
+
+统一入口与代理；无需代理的单进程项目可以不用此文件。
+
+<!-- BEGIN FILE: deploy/nginx.conf -->
+```nginx
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events { worker_connections 512; }
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    access_log /dev/stdout;
+    client_body_temp_path /tmp/client_body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        '' close;
+    }
+    server {
+        listen 8080;
+        server_name _;
+        client_max_body_size 100m;
+        root /usr/share/nginx/html;
+        location / { try_files $uri $uri/ /index.html; }
+        location ~ ^/(api/|ws(?:/|$)|health(?:/|$)) {
+            proxy_pass http://127.0.0.1:6400;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_buffering off;
+            proxy_read_timeout 3600s;
+        }
+    }
+}
+```
+<!-- END FILE -->
+
+### 15.3 `deploy/supervisord.conf`
+
+多进程管理；必须与 Dockerfile 的 CMD 及后端路径匹配。
+
+<!-- BEGIN FILE: deploy/supervisord.conf -->
+```ini
+[supervisord]
+nodaemon=true
+pidfile=/tmp/supervisord.pid
+logfile=/dev/null
+logfile_maxbytes=0
+
+[program:backend]
+command=/opt/venv/bin/python server_main.py --host 127.0.0.1 --port 6400
+directory=/app
+autorestart=true
+startsecs=3
+stopasgroup=true
+killasgroup=true
+stopwaitsecs=25
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+
+[program:nginx]
+command=/usr/sbin/nginx -g "daemon off;"
+autorestart=true
+startsecs=3
+stopasgroup=true
+killasgroup=true
+stopsignal=QUIT
+stopwaitsecs=10
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+```
+<!-- END FILE -->
+
+### 15.4 `deploy/compose.yaml`
+
+Compose 项目隔离、端口、卷与资源配置。
+
+<!-- BEGIN FILE: deploy/compose.yaml -->
+```yaml
+name: chatdev-personal
+services:
+  app:
+    image: chatdev:${CHATDEV_VERSION:?Run deploy.sh first}
+    env_file: .env
+    restart: unless-stopped
+    ports: ['0.0.0.0:8080:8080']
+    stop_grace_period: 40s
+    mem_limit: 1200m
+    cpus: 1.5
+    volumes:
+      - data:/app/data
+      - workspace:/app/WareHouse
+      - logs:/app/logs
+      - temp:/app/temp
+      - workflows:/app/yaml_instance
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 8
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+volumes:
+  data:
+  workspace:
+  logs:
+  temp:
+  workflows:
+```
+<!-- END FILE -->
+
+### 15.5 `deploy/build.sh`
+
+本地构建并导出完整发布包；保持与 Dockerfile、排除规则一致。
+
+<!-- BEGIN FILE: deploy/build.sh -->
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version="${1:-$(git rev-parse --short=12 HEAD)}"
+[[ "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo 'Invalid version'; exit 1; }
+out="${2:-/tmp/chatdev-release-$version}"
+mkdir -p "$out"
+# Use a clean context; the root development ignore file excludes frontend.
+context=$(mktemp -d)
+trap 'rm -rf "$context"' EXIT
+tar --exclude=.git --exclude=.venv --exclude=node_modules --exclude=dist --exclude='.env*' --exclude=.uv-cache --exclude=data --exclude=WareHouse --exclude=temp --exclude=logs --exclude=__pycache__ --exclude=.pytest_cache -cf - . | tar -C "$context" -xf -
+sed '\|^/frontend$|d' .dockerignore > "$context/.dockerignore"
+# Bash 3.2 (macOS) treats an empty array as unset under set -u.
+build_options=(--platform linux/amd64)
+if [[ -n "${BUILD_CA_BUNDLE:-}" ]]; then
+  build_options+=(--secret "id=build_ca,src=$BUILD_CA_BUNDLE")
+fi
+docker build "${build_options[@]}" -f "$context/deploy/Dockerfile" -t "chatdev:$version" "$context"
+docker save "chatdev:$version" | gzip > "$out/images.tar.gz"
+cp deploy/compose.yaml deploy/deploy.sh "$out/"
+printf '%s\n' "$version" > "$out/VERSION"
+echo "Release prepared: $out"
+```
+<!-- END FILE -->
+
+### 15.6 `deploy/publish.sh`
+
+唯一发布入口；应用配置白名单、项目参数和提示地址都在这里。
+
+<!-- BEGIN FILE: deploy/publish.sh -->
+```bash
+#!/usr/bin/env bash
+# The local .env is trusted, Bash-compatible configuration; never enable xtrace.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ -f .env ]] || { echo 'Copy .env.example to .env and fill in deployment settings.' >&2; exit 1; }
+set -a
+source .env
+set +a
+: "${DEPLOY_HOST:?Set DEPLOY_HOST in .env}"
+: "${DEPLOY_USER:?Set DEPLOY_USER in .env}"
+: "${API_KEY:?Set API_KEY in .env}"
+DEPLOY_PORT=${DEPLOY_PORT:-22}
+DEPLOY_PATH=${DEPLOY_PATH:-/opt/chatdev}
+[[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$DEPLOY_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || { echo 'Invalid SSH host/user'; exit 1; }
+[[ "$DEPLOY_PORT" =~ ^[0-9]+$ ]] && (( DEPLOY_PORT > 0 && DEPLOY_PORT < 65536 )) || { echo 'Invalid SSH port'; exit 1; }
+[[ "$DEPLOY_PATH" =~ ^/[a-zA-Z0-9_./-]+$ && "$DEPLOY_PATH" != / && "$DEPLOY_PATH" != *..* ]] || { echo 'DEPLOY_PATH must be an absolute path without spaces or ..'; exit 1; }
+[[ "$API_KEY" != sk-your-openai-api-key-here ]] || { echo 'Replace the example API_KEY'; exit 1; }
+for tool in docker ssh tar gzip git; do command -v "$tool" >/dev/null || { echo "Missing tool: $tool"; exit 1; }; done
+docker info >/dev/null
+ssh_options=(-p "$DEPLOY_PORT" -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+if [[ -n "${DEPLOY_SSH_KEY:-}" ]]; then
+  identity=${DEPLOY_SSH_KEY/#\~/$HOME}
+  [[ -f "$identity" ]] || { echo 'DEPLOY_SSH_KEY does not exist'; exit 1; }
+  ssh_options+=(-i "$identity" -o IdentitiesOnly=yes)
+fi
+target="$DEPLOY_USER@$DEPLOY_HOST"
+echo '1/3 Checking VPS access and Docker...'
+ssh "${ssh_options[@]}" "$target" "set -eu; test \"\$(uname -m)\" = x86_64; docker info >/dev/null; docker compose version; mkdir -p '$DEPLOY_PATH'; test -w '$DEPLOY_PATH'"
+version=${DEPLOY_VERSION:-$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=8 HEAD)}
+release=$(mktemp -d)
+trap 'rm -rf "$release"' EXIT
+umask 077
+# Forward only application settings. SSH configuration stays on the local machine.
+: > "$release/.env"
+BASE_URL=${BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+MAC_ALLOW_UNSAFE_CODE_EXECUTION=${MAC_ALLOW_UNSAFE_CODE_EXECUTION:-0}
+for name in BASE_URL API_KEY MAC_ALLOW_UNSAFE_CODE_EXECUTION SERPER_DEV_API_KEY JINA_API_KEY GEMINI_API_KEY MEM0_API_KEY; do
+  value=${!name:-}
+  [[ -n "$value" ]] || continue
+  [[ "$value" != *"'"* && "$value" != *$'\n'* && "$value" != *$'\r'* ]] || { echo "Unsupported quote/newline in $name"; exit 1; }
+  printf "%s='%s'\n" "$name" "$value" >> "$release/.env"
+done
+echo '2/3 Building and packaging image locally...'
+if bash deploy/build.sh "$version" "$release"; then
+  :
+else
+  status=$?
+  echo 'Build failed; upload and deployment cancelled.' >&2
+  exit "$status"
+fi
+# Check artifacts as well as exit status: an incomplete package must never
+# open another SSH connection or overwrite the deployed files.
+for artifact in images.tar.gz VERSION compose.yaml deploy.sh; do
+  [[ -s "$release/$artifact" ]] || { echo "Build output missing: $artifact; deployment cancelled." >&2; exit 1; }
+done
+[[ "$(cat "$release/VERSION")" == "$version" ]] || { echo 'Build version mismatch; deployment cancelled.' >&2; exit 1; }
+gzip -t "$release/images.tar.gz" || { echo 'Invalid image archive; deployment cancelled.' >&2; exit 1; }
+image_bytes=$(wc -c < "$release/images.tar.gz")
+echo "3/3 Uploading over SSH and deploying (image: $((image_bytes / 1048576)) MiB)..."
+echo 'After SSH authentication, transfer progress will appear every 5 seconds.'
+# Extract in a private staging directory; incomplete transfers do not overwrite config.
+tar -C "$release" -cf - images.tar.gz VERSION compose.yaml deploy.sh .env |
+  ssh "${ssh_options[@]}" "$target" "set -eu; umask 077; cd '$DEPLOY_PATH'; stage=\$(mktemp -d .upload.XXXXXX); watcher=; trap 'if [ -n \"\$watcher\" ]; then kill \"\$watcher\" 2>/dev/null || :; fi; rm -rf \"\$stage\"' EXIT; echo 'SSH authenticated. Receiving image archive...'; (while sleep 5; do if [ -f \"\$stage/images.tar.gz\" ]; then received=\$(wc -c < \"\$stage/images.tar.gz\"); echo \"Received \$((received / 1048576)) / $((image_bytes / 1048576)) MiB\"; else echo 'Receiving archive headers...'; fi; done) & watcher=\$!; tar -xf - -C \"\$stage\"; kill \"\$watcher\" 2>/dev/null || :; wait \"\$watcher\" 2>/dev/null || :; watcher=; echo 'Upload complete. Starting remote deployment...'; for f in images.tar.gz VERSION compose.yaml deploy.sh .env; do test -f \"\$stage/\$f\"; done; if [ -f .env ]; then cp .env .env.before-publish; chmod 600 .env.before-publish; fi; cp \"\$stage/.env\" .env.next; chmod 600 .env.next; mv .env.next .env; mv \"\$stage/images.tar.gz\" \"\$stage/VERSION\" \"\$stage/compose.yaml\" \"\$stage/deploy.sh\" .; bash deploy.sh"
+printf '\nDeployment complete. Open http://%s:8080 in your browser.\n' "$DEPLOY_HOST"
+echo 'Allow TCP 8080 in the Alibaba Cloud firewall for your client IP (see deploy/README-zh.md).'
+echo 'This HTTP endpoint has no login protection; restrict firewall sources to trusted IPs.'
+```
+<!-- END FILE -->
+
+### 15.7 `deploy/deploy.sh`
+
+远端部署与成功快照管理；不能只复制镜像启动命令而省略失败检查。
+
+<!-- BEGIN FILE: deploy/deploy.sh -->
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+docker info >/dev/null
+docker compose version >/dev/null
+[[ "$(uname -m)" == x86_64 ]] || { echo 'This bundle requires an x86_64 VPS'; exit 1; }
+if [[ ! -f .env ]]; then
+  umask 077
+  read -r -p 'Model API base URL [https://dashscope.aliyuncs.com/compatible-mode/v1]: ' base
+  read -r -s -p 'Model API key: ' key; echo
+  [[ -n "$key" ]] || { echo 'API key required'; exit 1; }
+  # Single-quoted dotenv values are literal; reject quote/newline input.
+  [[ "$key$base" != *"'"* && "$key$base" != *$'\n'* && "$key$base" != *$'\r'* ]] || exit 1
+  printf "BASE_URL='%s'\nAPI_KEY='%s'\nMAC_ALLOW_UNSAFE_CODE_EXECUTION=0\n" "${base:-https://dashscope.aliyuncs.com/compatible-mode/v1}" "$key" > .env
+  unset key
+fi
+version=$(cat VERSION)
+[[ "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || exit 1
+echo 'Loading image into Docker (this may take several minutes)...'
+docker load -i images.tar.gz
+# Test the candidate without overwriting the last successful version record.
+umask 077
+printf 'CHATDEV_VERSION=%s\n' "$version" > pending-version.env
+docker compose --env-file pending-version.env config --quiet
+echo 'Starting container and waiting for health checks...'
+docker compose --env-file pending-version.env up -d --remove-orphans --wait --wait-timeout 180
+docker compose --env-file pending-version.env exec -T app python -c "import urllib.request,json; r=json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/workflows')); assert isinstance(r['workflows'],list); print('Workflow API proxy OK')"
+# Only a fully validated deployment can advance successful/previous snapshots.
+# Keep application config and Compose together with the image version.
+if [[ -f successful-version.env ]]; then
+  cp successful-version.env previous-version.env
+  cp successful-app.env previous-app.env
+  cp successful-compose.yaml previous-compose.yaml
+  chmod 600 previous-version.env previous-app.env previous-compose.yaml
+fi
+cp .env successful-app.env
+cp compose.yaml successful-compose.yaml
+cp pending-version.env successful-version.env
+cp pending-version.env version.env
+chmod 600 successful-*.env successful-compose.yaml
+echo 'Deployment health checks passed.'
+```
+<!-- END FILE -->
+
+### 15.8 `.env.example`
+
+配置说明和占位值；用户复制为本地 .env 后填写真实值。
+
+<!-- BEGIN FILE: .env.example -->
+```bash
+# ============================================================================
+# LLM Provider Configuration
+# ============================================================================
+# BASE_URL and API_KEY are the standard configurations for model call authentication.
+# These variables support OpenAI, Gemini, LM Studio, Ollama, and other providers.
+
+BASE_URL=https://api.openai.com/v1
+API_KEY=sk-your-openai-api-key-here
+
+# Disabled by default. Enable only for trusted workflows; this is not a sandbox.
+# Covers Python nodes, code_save_and_run, execute_code, uv tools, Manim, and local MCP.
+# Set in the server environment; workflow vars and tool env overrides cannot enable it.
+MAC_ALLOW_UNSAFE_CODE_EXECUTION=0
+
+# Example BASE_URL values:
+# - OpenAI:    https://api.openai.com/v1
+# - Gemini:    https://generativelanguage.googleapis.com
+# - LM Studio: http://localhost:1234/v1
+# - Ollama:    http://localhost:11434/v1
+
+# ============================================================================
+# Optional: Web Search and Reading Tools
+# ============================================================================
+
+# SERPER_DEV_API_KEY=your-serper-api-key-here
+# Get from: https://serper.dev
+
+# JINA_API_KEY=your-jina-api-key-here
+# Get from: https://jina.ai
+
+# ============================================================================
+# One-command VPS deployment: bash deploy/publish.sh
+# ============================================================================
+# Copy this file to the repository root as .env. It is loaded by Bash:
+# quote values containing spaces, $ or # with single quotes. Never commit .env.
+# Set API_KEY and BASE_URL above to your real model provider configuration.
+# Publishing REPLACES the remote app .env with the local allowlisted settings.
+# Keep app configuration here; remote-only additions are not merged.
+# Bailian example: BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+# App URL after deployment: http://DEPLOY_HOST:8080 (no SSH tunnel).
+# Allow inbound TCP 8080 from your trusted client IP in the VPS firewall.
+# HTTP is unencrypted and the app has no public login screen.
+DEPLOY_HOST=120.26.22.130
+DEPLOY_USER=root
+DEPLOY_PORT=22
+# Absolute remote directory, writable by DEPLOY_USER; no spaces.
+DEPLOY_PATH=/opt/chatdev
+# Optional local SSH private key PATH, NOT its contents. Empty uses SSH agent/config.
+# Supports ~/.ssh/... . Password authentication can prompt via SSH;
+# do not put your SSH password or private key contents in this file.
+DEPLOY_SSH_KEY=
+# Optional unique image tag; empty generates timestamp + Git commit automatically.
+DEPLOY_VERSION=
+# Optional trusted certificate bundle for builds behind a corporate proxy.
+# BUILD_CA_BUNDLE=/path/to/trusted-ca-bundle.crt
+# Prerequisites: local Docker (linux/amd64 builds), Bash, Git, SSH, tar, gzip;
+# VPS: x86_64, Docker + Compose v2 with `up --wait`, SSH user has Docker permission.
+# Docker/Compose installation and SSH credentials are a one-time prerequisite.
+```
+<!-- END FILE -->
+
+### 15.9 `.dockerignore`
+
+当前完整构建排除规则；移植时必须核对新项目所需构建文件。
+
+<!-- BEGIN FILE: .dockerignore -->
+```text
+.git
+.gitignore
+.gitattributes
+
+*.pyc
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+__pycache__/
+.venv/
+env/
+venv/
+.uv-cache
+.env
+.env.*
+
+node_modules/
+WareHouse/
+data/
+temp/
+logs
+
+/frontend
+README*
+compose.yml
+Dockerfile
+```
+<!-- END FILE -->
+
+### 15.10 `.gitignore`
+
+当前 Git 排除规则；与目标项目原规则合并，至少排除真实 .env。
+
+<!-- BEGIN FILE: .gitignore -->
+```text
+# Python
+__pycache__/
+*.pyc
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# uv
+.uv-cache/
+
+# IDEs
+.idea/
+.vscode/
+frontend/.vscode/
+
+# OS
+.DS_Store
+
+# Environment
+.env
+
+# Project Specific
+logs/
+node_modules/
+data/
+temp/
+WareHouse/
+```
+<!-- END FILE -->
+
+### 15.11 `deploy/tests/test_publish.py`
+
+可选开发测试：模拟 SSH/Docker，检查发布编排和传输失败边界。
+
+<!-- BEGIN FILE: deploy/tests/test_publish.py -->
+```python
+"""Exercise publishing without real SSH, credentials, or image builds.
+
+Run: python3 -m unittest discover -s deploy/tests -v
+Set CHATDEV_TEST_BASH to an alternate Bash executable/wrapper to test older Bash.
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+class PublishTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="chatdev-publish-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        source = Path(__file__).resolve().parents[1]
+        shutil.copytree(source, self.repo / "deploy")
+        shutil.copy(source.parent / ".dockerignore", self.repo / ".dockerignore")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.remote = self.root / "remote"
+        self.log = self.root / "calls"
+        self.executable("docker", '''echo "$1" >> "$CALLS"
+if [[ "$1" == build && "${FAIL_BUILD:-}" == 1 ]]; then exit 42; fi
+if [[ "$1" == save ]]; then printf 'test-image'; fi
+''')
+        self.executable("ssh", '''echo ssh >> "$CALLS"
+bash -c "${!#}"
+''')
+        self.executable("git", "printf 'test-commit\\n'\n")
+        (self.repo / ".env").write_text(
+            f"DEPLOY_HOST=example.test\nDEPLOY_USER=tester\nDEPLOY_PATH={self.remote}\n"
+            "DEPLOY_VERSION=test-release\nBASE_URL=https://example.test/v1\n"
+            "API_KEY='test-$literal#key'\n"
+        )
+        self.env = dict(os.environ, PATH=str(self.bin) + ":" + os.environ["PATH"],
+                        CALLS=str(self.log))
+
+    def executable(self, name, script):
+        path = self.bin / name
+        path.write_text("#!/usr/bin/env bash\nset -eu\n" + script)
+        path.chmod(0o755)
+
+    def publish(self, **env):
+        return subprocess.run(
+            [os.environ.get("CHATDEV_TEST_BASH", "bash"), "deploy/publish.sh"],
+            cwd=self.repo, env=dict(self.env, **env), capture_output=True, text=True,
+        )
+
+    def test_success_preserves_literal_secret_and_filters_settings(self):
+        self.remote.mkdir()
+        (self.remote / ".env").write_text("API_KEY=old-test-key\nREMOTE_ONLY=old-value\n")
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.remote / ".env").read_text(),
+                         "BASE_URL='https://example.test/v1'\n"
+                         "API_KEY='test-$literal#key'\nMAC_ALLOW_UNSAFE_CODE_EXECUTION='0'\n")
+        self.assertEqual((self.remote / ".env").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.remote / ".env.before-publish").read_text(),
+                         "API_KEY=old-test-key\nREMOTE_ONLY=old-value\n")
+        self.assertEqual((self.remote / ".env.before-publish").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.remote / "VERSION").read_text().strip(), "test-release")
+        self.assertFalse(list(self.remote.glob(".upload.*")))
+        self.assertNotIn("test-$literal#key", result.stdout + result.stderr)
+        self.assertIn("SSH authenticated. Receiving image archive", result.stdout)
+        self.assertIn("Upload complete. Starting remote deployment", result.stdout)
+        self.assertIn("Open http://example.test:8080 in your browser", result.stdout)
+        self.assertNotIn("ssh -N", result.stdout)
+
+    def test_slow_upload_reports_progress(self):
+        # Simulate a slow receiver without credentials or network access.
+        self.executable("tar", '''if [[ "$1" == -xf ]]; then
+  : > "$4/images.tar.gz"
+  sleep 6
+fi
+PATH="${PATH#*:}"
+exec tar "$@"
+''')
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Received 0 / 0 MiB", result.stdout)
+        self.assertFalse(list(self.remote.glob(".upload.*")))
+
+    def assert_no_upload(self, result):
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.log.read_text().splitlines().count("ssh"), 1)
+        self.assertFalse((self.remote / "VERSION").exists())
+
+    def test_failed_build_never_uploads(self):
+        result = self.publish(FAIL_BUILD="1")
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        self.assert_no_upload(result)
+
+    def test_successful_exit_without_artifacts_never_uploads(self):
+        (self.repo / "deploy/build.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        result = self.publish()
+        self.assert_no_upload(result)
+        self.assertIn("Build output missing", result.stderr)
+
+    def test_corrupt_archive_never_uploads(self):
+        (self.repo / "deploy/build.sh").write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$1" > "$2/VERSION"
+for name in compose.yaml deploy.sh images.tar.gz; do printf broken > "$2/$name"; done
+''')
+        result = self.publish()
+        self.assert_no_upload(result)
+        self.assertIn("Invalid image archive", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+<!-- END FILE -->
+
+### 15.12 `deploy/tests/test_deploy.py`
+
+可选开发测试：检查连续发布失败后成功版本与配置快照仍保留。
+
+<!-- BEGIN FILE: deploy/tests/test_deploy.py -->
+```python
+"""Verify successful release records survive failed deployment attempts."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+class DeployTests(unittest.TestCase):
+    def test_failures_preserve_last_successful_image_and_configuration(self):
+        with tempfile.TemporaryDirectory(prefix='chatdev-deploy-') as directory:
+            root = Path(directory)
+            shutil.copy(Path(__file__).resolve().parents[1] / 'deploy.sh', root)
+            binary = root / 'bin'
+            binary.mkdir()
+            docker = binary / 'docker'
+            docker.write_text('''#!/usr/bin/env bash
+set -eu
+if [[ "$1" == load && "${FAIL_STAGE:-}" == load ]]; then exit 41; fi
+if [[ "$1" == compose && "$*" == *" up "* && "${FAIL_STAGE:-}" == startup ]]; then exit 42; fi
+if [[ "$1" == compose && "$*" == *" exec "* && "${FAIL_STAGE:-}" == health ]]; then exit 43; fi
+''')
+            docker.chmod(0o755)
+            env = dict(os.environ, PATH=str(binary) + ':' + os.environ['PATH'])
+
+            def deploy(version, fail=''):
+                (root / 'VERSION').write_text(version + '\n')
+                (root / '.env').write_text('API_KEY=test-' + version + '\n')
+                (root / 'compose.yaml').write_text('# compose-' + version + '\n')
+                return subprocess.run(
+                    [os.environ.get('CHATDEV_TEST_BASH', 'bash'), 'deploy.sh'],
+                    cwd=root, env=dict(env, FAIL_STAGE=fail), capture_output=True, text=True,
+                )
+
+            # A legacy version file alone is not a verified success snapshot.
+            (root / 'version.env').write_text('CHATDEV_VERSION=legacy-attempt\n')
+            result = deploy('A')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((root / 'previous-version.env').exists())
+            for stage in ('load', 'startup', 'health'):
+                with self.subTest(stage=stage):
+                    result = deploy('B-' + stage, stage)
+                    self.assertNotEqual(result.returncode, 0)
+                    for name in ('version.env', 'successful-version.env'):
+                        self.assertEqual((root / name).read_text(), 'CHATDEV_VERSION=A\n')
+                    self.assertEqual((root / 'successful-app.env').read_text(), 'API_KEY=test-A\n')
+                    self.assertEqual((root / 'successful-compose.yaml').read_text(), '# compose-A\n')
+                    self.assertFalse((root / 'previous-version.env').exists())
+
+            result = deploy('C')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / 'version.env').read_text(), 'CHATDEV_VERSION=C\n')
+            self.assertEqual((root / 'successful-app.env').read_text(), 'API_KEY=test-C\n')
+            self.assertEqual((root / 'previous-version.env').read_text(), 'CHATDEV_VERSION=A\n')
+            self.assertEqual((root / 'previous-app.env').read_text(), 'API_KEY=test-A\n')
+            self.assertEqual((root / 'previous-compose.yaml').read_text(), '# compose-A\n')
+            for name in ('successful-app.env', 'previous-app.env'):
+                self.assertEqual((root / name).stat().st_mode & 0o777, 0o600)
+
+
+if __name__ == '__main__':
+    unittest.main()
+```
+<!-- END FILE -->
+
+## 16. 可选：从这一个 Markdown 提取参考文件
+
+也可以手工复制第 15 节的代码块。如果目标电脑有 Python 3，把本文放到目标项目根目录，在该目录执行下面的命令，即可从本文本身提取全部 12 个参考文件。该工具只负责生成文件，不安装依赖、不连接服务器、不部署项目。
+
+为了保留已有项目，命令会先检查全部目标路径；发现任意同名文件或同名符号链接时停止，不覆盖已有文件。已有部署文件的项目请在空的临时目录提取后，逐文件合并；不要先删除业务配置。
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+import re
+
+document = Path('Docker项目在vps一键部署浏览器访问方案.md')
+text = document.read_text(encoding='utf-8')
+pattern = r'^<!-- BEGIN FILE: ([^\n]+) -->\n```[^\n]*\n(.*?)^```\n<!-- END FILE -->'
+blocks = re.findall(pattern, text, flags=re.MULTILINE | re.DOTALL)
+if len(blocks) != 12:
+    raise SystemExit('完整文件块数量不符，停止提取，请检查文档是否完整。')
+root = Path.cwd().resolve()
+prepared = []
+seen = set()
+for name, content in blocks:
+    relative = Path(name)
+    if relative.is_absolute() or '..' in relative.parts or name in seen:
+        raise SystemExit('文件路径无效或重复：' + name)
+    seen.add(name)
+    path = root / relative
+    if not path.resolve().is_relative_to(root):
+        raise SystemExit('路径超出项目目录：' + name)
+    if path.exists() or path.is_symlink():
+        raise SystemExit('目标已存在，请手工合并：' + name)
+    prepared.append((path, content))
+for path, content in prepared:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding='utf-8')
+    print('已创建：' + str(path.relative_to(root)))
+print('文件提取完成。请按正文适配项目参数，再创建本地 .env。')
+PY
+```
+
+上述提取工具使用 Python 3.9+ 的路径检查接口；发布脚本本身不依赖 Python。生成文件后 `bash deploy/publish.sh` 仍然是唯一发布命令，不要把提取步骤作为每次发布的前置步骤。
+
+## 17. 独立使用时的最后核对
+
+- 本文件第 15 节的 12 个文件已完整落地，原仓库的 `deploy/README-zh.md` 不是必需输入。
+- 业务代码、依赖清单/锁文件由目标项目提供，Dockerfile已适配；没有硬编码引用原项目的源码或不存在的接口。
+- 镜像名、Compose 项目名、部署目录已隔离；前端、宿主机入口、内部后端和 SSH 四种地址/端口已分别核对。
+- `.env.example` 已改成该项目所需字段，`publish.sh` 的检查及白名单同步修改；真实 .env、私钥和配置备份不进入镜像或 Git。
+- 阿里云 Docker/Compose、架构、磁盘、SSH和云防火墙已准备好；公网 HTTP 的适用范围已确认。
+- 第 11 节的容器、宿主机和浏览器验收已完成；配置与版本恢复步骤不依赖原仓库中的其他文档。
+- 第 15 节的回归测试仅模拟 Docker/SSH，不证明真实服务器可达。测试参考环境是 x86_64 Linux + Python 3.9+；测试中的远端命令在本机模拟执行，ARM Mac 不应把本机 `uname -m` 当成远端架构验收。发布流程本身支持 ARM Mac 构建 x86_64 镜像。
+
+本指南的交付边界是：只保留这一份 Markdown，仍可重建全部部署工具、了解配置和操作方式，并为目标项目完成适配；不需要打开原项目的任何被引用脚本。
