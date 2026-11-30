@@ -145,7 +145,7 @@ ssh -t USER@120.26.22.130 'cd ~/chatdev && bash deploy.sh'
 - 查看状态：在服务器 `~/chatdev` 下执行 `docker compose --env-file version.env ps`。
 - 查看日志：`docker compose --env-file version.env logs --tail=100`。
 - 停止：`docker compose --env-file version.env stop`。重新启动：`docker compose --env-file version.env up -d --wait`。
-- 回退：上一版镜像尚在本机时，执行 `docker compose --env-file previous-version.env up -d --wait`；随后将 `previous-version.env` 复制为 `version.env`。镜像回退不恢复数据；升级若涉及数据格式变化，先恢复兼容备份。
+- 恢复/回退：版本号、应用 `.env` 和 Compose 必须配套恢复。脚本仅在健康与业务检查通过后更新 `successful-*` 和 `previous-*` 快照，失败尝试不会推进成功记录；首次升级前请保留旧部署备份。具体复制与恢复命令见根目录的[通用部署指南](../Docker项目在vps一键部署浏览器访问方案.md)。数据库和文件需单独备份恢复。
 - 数据、上传/生成文件、工作流和日志使用 Docker 命名卷，普通更新和重启保留。不要执行 `down -v` 或删除这些卷。工作流卷首次从镜像初始化，后续保留你的修改，新版内置示例不会自动覆盖它。
 - 备份：先停止容器，在阿里云控制台创建磁盘快照，完成后启动；重要结果另外下载到自己的电脑。快照费用以控制台为准。
 - 容器日志已轮转；应用文件日志和生成文件仍会增长，定期下载/清理不需要的结果，检查 `df -h`、`docker system df`。不要自动清除回退所需的镜像。
@@ -159,3 +159,5 @@ Compose 设置整个容器内存限额 1200 MiB、CPU 限额 1.5 核，预留系
 ## 当前构建验证
 
 已在开发云环境构建单镜像，并通过单容器健康检查、首页与前端路由、工作流 API、WebSocket 握手、后端进程异常恢复和容器重建后数据保留验证。未在目标 VPS 上执行，真实模型请求仍需使用你的供应商密钥验收。
+
+发布时本地白名单配置会整体替换远端 `.env`，不是合并；最近替换前的文件保存在 `.env.before-publish`，最后成功的完整配置保存在 `successful-app.env`。普通 HTTP 不适用于依赖浏览器安全上下文的全部功能；此类项目需改为 HTTPS 并验证。

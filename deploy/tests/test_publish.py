@@ -53,12 +53,17 @@ bash -c "${!#}"
         )
 
     def test_success_preserves_literal_secret_and_filters_settings(self):
+        self.remote.mkdir()
+        (self.remote / ".env").write_text("API_KEY=old-test-key\nREMOTE_ONLY=old-value\n")
         result = self.publish()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.remote / ".env").read_text(),
                          "BASE_URL='https://example.test/v1'\n"
                          "API_KEY='test-$literal#key'\nMAC_ALLOW_UNSAFE_CODE_EXECUTION='0'\n")
         self.assertEqual((self.remote / ".env").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.remote / ".env.before-publish").read_text(),
+                         "API_KEY=old-test-key\nREMOTE_ONLY=old-value\n")
+        self.assertEqual((self.remote / ".env.before-publish").stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.remote / "VERSION").read_text().strip(), "test-release")
         self.assertFalse(list(self.remote.glob(".upload.*")))
         self.assertNotIn("test-$literal#key", result.stdout + result.stderr)

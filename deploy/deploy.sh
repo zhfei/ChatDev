@@ -18,13 +18,24 @@ version=$(cat VERSION)
 [[ "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || exit 1
 echo 'Loading image into Docker (this may take several minutes)...'
 docker load -i images.tar.gz
-# Keep previous version metadata for a manual rollback. Never delete volumes.
-if [[ -f version.env ]] && ! grep -qxF "CHATDEV_VERSION=$version" version.env; then
-  cp version.env previous-version.env
-fi
-printf 'CHATDEV_VERSION=%s\n' "$version" > version.env
-docker compose --env-file version.env config --quiet
+# Test the candidate without overwriting the last successful version record.
+umask 077
+printf 'CHATDEV_VERSION=%s\n' "$version" > pending-version.env
+docker compose --env-file pending-version.env config --quiet
 echo 'Starting container and waiting for health checks...'
-docker compose --env-file version.env up -d --remove-orphans --wait --wait-timeout 180
-docker compose --env-file version.env exec -T app python -c "import urllib.request,json; r=json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/workflows')); assert isinstance(r['workflows'],list); print('Workflow API proxy OK')"
+docker compose --env-file pending-version.env up -d --remove-orphans --wait --wait-timeout 180
+docker compose --env-file pending-version.env exec -T app python -c "import urllib.request,json; r=json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/workflows')); assert isinstance(r['workflows'],list); print('Workflow API proxy OK')"
+# Only a fully validated deployment can advance successful/previous snapshots.
+# Keep application config and Compose together with the image version.
+if [[ -f successful-version.env ]]; then
+  cp successful-version.env previous-version.env
+  cp successful-app.env previous-app.env
+  cp successful-compose.yaml previous-compose.yaml
+  chmod 600 previous-version.env previous-app.env previous-compose.yaml
+fi
+cp .env successful-app.env
+cp compose.yaml successful-compose.yaml
+cp pending-version.env successful-version.env
+cp pending-version.env version.env
+chmod 600 successful-*.env successful-compose.yaml
 echo 'Deployment health checks passed.'
