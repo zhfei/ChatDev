@@ -61,7 +61,6 @@ echo 'After SSH authentication, transfer progress will appear every 5 seconds.'
 # Extract in a private staging directory; incomplete transfers do not overwrite config.
 tar -C "$release" -cf - images.tar.gz VERSION compose.yaml deploy.sh .env |
   ssh "${ssh_options[@]}" "$target" "set -eu; umask 077; cd '$DEPLOY_PATH'; stage=\$(mktemp -d .upload.XXXXXX); watcher=; trap 'if [ -n \"\$watcher\" ]; then kill \"\$watcher\" 2>/dev/null || :; fi; rm -rf \"\$stage\"' EXIT; echo 'SSH authenticated. Receiving image archive...'; (while sleep 5; do if [ -f \"\$stage/images.tar.gz\" ]; then received=\$(wc -c < \"\$stage/images.tar.gz\"); echo \"Received \$((received / 1048576)) / $((image_bytes / 1048576)) MiB\"; else echo 'Receiving archive headers...'; fi; done) & watcher=\$!; tar -xf - -C \"\$stage\"; kill \"\$watcher\" 2>/dev/null || :; wait \"\$watcher\" 2>/dev/null || :; watcher=; echo 'Upload complete. Starting remote deployment...'; for f in images.tar.gz VERSION compose.yaml deploy.sh .env; do test -f \"\$stage/\$f\"; done; cp \"\$stage/.env\" .env.next; chmod 600 .env.next; mv .env.next .env; mv \"\$stage/images.tar.gz\" \"\$stage/VERSION\" \"\$stage/compose.yaml\" \"\$stage/deploy.sh\" .; bash deploy.sh"
-printf '\nDeployment complete. Access from your computer:\nssh -N -p %q ' "$DEPLOY_PORT"
-if [[ -n "${identity:-}" ]]; then printf -- '-i %q ' "$identity"; fi
-printf -- '-L 8080:127.0.0.1:8080 %q\n' "$target"
-echo 'Then open http://localhost:8080'
+printf '\nDeployment complete. Open http://%s:8080 in your browser.\n' "$DEPLOY_HOST"
+echo 'Allow TCP 8080 in the Alibaba Cloud firewall for your client IP (see deploy/README-zh.md).'
+echo 'This HTTP endpoint has no login protection; restrict firewall sources to trusted IPs.'

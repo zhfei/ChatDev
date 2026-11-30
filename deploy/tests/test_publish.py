@@ -64,6 +64,8 @@ bash -c "${!#}"
         self.assertNotIn("test-$literal#key", result.stdout + result.stderr)
         self.assertIn("SSH authenticated. Receiving image archive", result.stdout)
         self.assertIn("Upload complete. Starting remote deployment", result.stdout)
+        self.assertIn("Open http://example.test:8080 in your browser", result.stdout)
+        self.assertNotIn("ssh -N", result.stdout)
 
     def test_slow_upload_reports_progress(self):
         # Simulate a slow receiver without credentials or network access.
