@@ -28,6 +28,7 @@ class PublishTests(unittest.TestCase):
         self.executable("docker", '''echo "$1" >> "$CALLS"
 if [[ "$1" == build && "${FAIL_BUILD:-}" == 1 ]]; then exit 42; fi
 if [[ "$1" == save ]]; then printf 'test-image'; fi
+if [[ "$1" == compose && "$*" == *" port app 8080" ]]; then echo 0.0.0.0:8080; fi
 ''')
         self.executable("ssh", '''echo ssh >> "$CALLS"
 bash -c "${!#}"

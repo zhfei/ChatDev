@@ -23,7 +23,13 @@ umask 077
 printf 'CHATDEV_VERSION=%s\n' "$version" > pending-version.env
 docker compose --env-file pending-version.env config --quiet
 echo 'Starting container and waiting for health checks...'
-docker compose --env-file pending-version.env up -d --remove-orphans --wait --wait-timeout 180
+docker compose --env-file pending-version.env up -d --force-recreate --remove-orphans --wait --wait-timeout 180
+published=$(docker compose --env-file pending-version.env port app 8080)
+if [[ "$published" != '0.0.0.0:8080' ]]; then
+  echo "Public port check failed: expected 0.0.0.0:8080, got $published" >&2
+  exit 1
+fi
+echo "Public HTTP port verified: $published (no SSH tunnel required)"
 docker compose --env-file pending-version.env exec -T app python -c "import urllib.request,json; r=json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/workflows')); assert isinstance(r['workflows'],list); print('Workflow API proxy OK')"
 # Only a fully validated deployment can advance successful/previous snapshots.
 # Keep application config and Compose together with the image version.

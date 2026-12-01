@@ -215,7 +215,7 @@ DEPLOY_VERSION=
 6. 经 SSH 把发布文件和应用 `.env` 上传到远端私有临时目录，传输期间每 5 秒报告镜像接收量。
 7. 上传结束后检查文件，再替换部署目录中的配置及发布文件。传输未完成时不会先覆盖正在使用的部署配置。
 8. `docker load -i images.tar.gz` 加载镜像，把候选版本写入 `pending-version.env`；此时不改成功版本记录。
-9. 校验 Compose，执行 `docker compose --env-file pending-version.env up -d --remove-orphans --wait --wait-timeout 180`。
+9. 校验 Compose，执行 `docker compose --env-file pending-version.env up -d --force-recreate --remove-orphans --wait --wait-timeout 180`，强制应用新端口映射；随后用 Compose port 检查实际绑定必须为 `0.0.0.0:8080`，否则停止并保留旧成功记录。
 10. 经 Nginx 请求代表性业务接口。全部通过后，将上一成功记录复制为 `previous-*` 快照，保存本次 `successful-*` 快照并更新 `version.env`，最后输出 `http://DEPLOY_HOST:8080`。
 
 远端部署目录中的状态文件：
@@ -357,7 +357,7 @@ python3 -m unittest discover -s deploy/tests -v
 | 镜像名 | `chatdev` | `build.sh` 的 build/save、`compose.yaml` 的 image、镜像排查/恢复命令 |
 | Compose 项目名 | `chatdev-personal` | `compose.yaml` 顶层 name；保持同一项目历次发布一致，其他项目用不同名称 |
 | 版本变量 | `CHATDEV_VERSION` | `compose.yaml`、`deploy.sh` 所写的版本文件；已存在快照也依赖该名称 |
-| 宿主机应用端口 | `8080` | `compose.yaml` 映射左侧、`publish.sh` 访问提示、阿里云防火墙及宿主机访问/恢复命令 |
+| 宿主机应用端口 | `8080` | `compose.yaml` 映射左侧、`publish.sh` 访问提示、`deploy.sh` 公网绑定检查、阿里云防火墙及宿主机访问/恢复命令 |
 | 容器统一入口端口 | `8080` | Nginx listen（或应用监听）、Compose 映射右侧、Dockerfile EXPOSE/HEALTHCHECK、Compose healthcheck、`deploy.sh` 内部验收请求 |
 | 容器内部后端端口 | `6400` | `supervisord.conf` 后端启动参数、`nginx.conf` proxy_pass；无需发布公网 |
 | 业务路径与启动方式 | `/app`、`server_main.py` | Dockerfile WORKDIR/COPY/权限、Supervisor command/directory、实际业务写入目录 |
@@ -367,7 +367,7 @@ python3 -m unittest discover -s deploy/tests -v
 | 业务环境变量 | `API_KEY` 等白名单 | `.env.example`、`publish.sh` 的必填检查/白名单/序列化、应用读取逻辑及测试 |
 | 构建架构及排除规则 | `linux/amd64`、`x86_64` | `build.sh`、`publish.sh`/`deploy.sh` 架构检查、Dockerfile 依赖、构建上下文与 `.dockerignore` |
 
-例如只把宿主机入口改为 8090，映射为 `0.0.0.0:8090:8080`：浏览器、防火墙、发布提示和宿主机 curl 使用 8090；Nginx、容器内健康检查仍使用 8080；SSH 仍使用 22，内部后端仍使用 6400。四种端口各自独立，不要统一替换。
+例如只把宿主机入口改为 8090，映射为 `0.0.0.0:8090:8080`：浏览器、防火墙、发布提示、`deploy.sh` 检查所期待的宿主机绑定及宿主机 curl 使用 8090；Nginx、容器内健康检查仍使用 8080；SSH 仍使用 22，内部后端仍使用 6400。四种端口各自独立，不要统一替换。
 
 ## 13. 迁移到其他 Docker 项目的实施顺序
 
@@ -433,7 +433,7 @@ python3 -m unittest discover -s deploy/tests -v
 
 以下各代码块均为完整文件内容，不省略中间实现。迁移前保留目标项目已有文件；对于 `.gitignore`、`.dockerignore`、`.env.example`，应结合目标项目合并规则和配置，不能盲目覆盖。
 
-快照依据：本仓库 `afc0101` 版本的部署实现。后续修改目标项目时，优先保持脚本、配置与说明相互一致；本文不会自动跟随外部仓库变更。
+快照依据：本文件随同提交的部署实现（含公网端口强制重建与实际绑定检查）。后续修改目标项目时，优先保持脚本、配置与说明相互一致；本文不会自动跟随外部仓库变更。
 
 ### 15.1 `deploy/Dockerfile`
 
@@ -747,7 +747,13 @@ umask 077
 printf 'CHATDEV_VERSION=%s\n' "$version" > pending-version.env
 docker compose --env-file pending-version.env config --quiet
 echo 'Starting container and waiting for health checks...'
-docker compose --env-file pending-version.env up -d --remove-orphans --wait --wait-timeout 180
+docker compose --env-file pending-version.env up -d --force-recreate --remove-orphans --wait --wait-timeout 180
+published=$(docker compose --env-file pending-version.env port app 8080)
+if [[ "$published" != '0.0.0.0:8080' ]]; then
+  echo "Public port check failed: expected 0.0.0.0:8080, got $published" >&2
+  exit 1
+fi
+echo "Public HTTP port verified: $published (no SSH tunnel required)"
 docker compose --env-file pending-version.env exec -T app python -c "import urllib.request,json; r=json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/workflows')); assert isinstance(r['workflows'],list); print('Workflow API proxy OK')"
 # Only a fully validated deployment can advance successful/previous snapshots.
 # Keep application config and Compose together with the image version.
@@ -943,6 +949,7 @@ class PublishTests(unittest.TestCase):
         self.executable("docker", '''echo "$1" >> "$CALLS"
 if [[ "$1" == build && "${FAIL_BUILD:-}" == 1 ]]; then exit 42; fi
 if [[ "$1" == save ]]; then printf 'test-image'; fi
+if [[ "$1" == compose && "$*" == *" port app 8080" ]]; then echo 0.0.0.0:8080; fi
 ''')
         self.executable("ssh", '''echo ssh >> "$CALLS"
 bash -c "${!#}"
@@ -1059,6 +1066,9 @@ class DeployTests(unittest.TestCase):
 set -eu
 if [[ "$1" == load && "${FAIL_STAGE:-}" == load ]]; then exit 41; fi
 if [[ "$1" == compose && "$*" == *" up "* && "${FAIL_STAGE:-}" == startup ]]; then exit 42; fi
+if [[ "$1" == compose && "$*" == *" port app 8080" ]]; then
+  if [[ "${FAIL_STAGE:-}" == binding ]]; then echo 127.0.0.1:8080; else echo 0.0.0.0:8080; fi
+fi
 if [[ "$1" == compose && "$*" == *" exec "* && "${FAIL_STAGE:-}" == health ]]; then exit 43; fi
 ''')
             docker.chmod(0o755)
@@ -1078,7 +1088,7 @@ if [[ "$1" == compose && "$*" == *" exec "* && "${FAIL_STAGE:-}" == health ]]; t
             result = deploy('A')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((root / 'previous-version.env').exists())
-            for stage in ('load', 'startup', 'health'):
+            for stage in ('load', 'startup', 'binding', 'health'):
                 with self.subTest(stage=stage):
                     result = deploy('B-' + stage, stage)
                     self.assertNotEqual(result.returncode, 0)

@@ -19,6 +19,9 @@ class DeployTests(unittest.TestCase):
 set -eu
 if [[ "$1" == load && "${FAIL_STAGE:-}" == load ]]; then exit 41; fi
 if [[ "$1" == compose && "$*" == *" up "* && "${FAIL_STAGE:-}" == startup ]]; then exit 42; fi
+if [[ "$1" == compose && "$*" == *" port app 8080" ]]; then
+  if [[ "${FAIL_STAGE:-}" == binding ]]; then echo 127.0.0.1:8080; else echo 0.0.0.0:8080; fi
+fi
 if [[ "$1" == compose && "$*" == *" exec "* && "${FAIL_STAGE:-}" == health ]]; then exit 43; fi
 ''')
             docker.chmod(0o755)
@@ -38,7 +41,7 @@ if [[ "$1" == compose && "$*" == *" exec "* && "${FAIL_STAGE:-}" == health ]]; t
             result = deploy('A')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((root / 'previous-version.env').exists())
-            for stage in ('load', 'startup', 'health'):
+            for stage in ('load', 'startup', 'binding', 'health'):
                 with self.subTest(stage=stage):
                     result = deploy('B-' + stage, stage)
                     self.assertNotEqual(result.returncode, 0)
